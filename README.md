@@ -64,7 +64,7 @@ You will need:
 To install Fax Rx:
 
 1. Clone the repo:
-   * `git clone git@github.com:davidferguson/newton-fax-rx.git`
+   * `git clone https://github.com/davidferguson/newton-fax-rx.git`
    * `cd newton-fax-rx`
 2. Connect the Newton to the Mac with the serial cable, and find the name of the serial port:
    * `ls /dev/cu.*`
@@ -210,5 +210,11 @@ AI-assisted contributions are fine, but please say so in the pull request, and o
 - [spandsp](https://github.com/freeswitch/spandsp) by Steve Underwood, the fax machine at the other end of the sender's tests
 - [uamodem](https://github.com/rosorio/uamodem) and [D-Modem](https://github.com/D-Modem/D-Modem/pull/75), for how to talk to the Apple USB Modem
 - UnixNPI and NewTen, for the sequence of messages used to install a package
+
+## Licence
+
+Fax Rx is Copyright (c) 2027 David Ferguson, and is licensed under the MIT License. Please see [LICENSE](LICENSE) for details.
+
+**The exception is code from Leibniz, which may be under a different licence.** [`app/emulator/leibniz.patch`](app/emulator/leibniz.patch) contains parts of its source code, which is Copyright (c) Steve White, and the MIT License here doesn't cover those. Leibniz didn't state a licence when this was written, so check [its repository](https://github.com/pablomarx/Leibniz) before reusing them. It's only used for the emulator tests, and isn't part of the app, the loader or the fax tester.
 
 This project has no affiliation with Apple. Newton and MessagePad are trademarks of Apple Inc.
