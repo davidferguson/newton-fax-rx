@@ -1,6 +1,8 @@
 # Fax Rx
 Receive faxes on an Apple Newton MessagePad running Newton OS 1.x
 
+**This project was written with AI**, directed by me and tested on a real Newton. See [Use of AI](#use-of-ai) for what that means.
+
 ---
 
 The early Newtons can send a fax, but they can't receive one. Newton OS 1.2, as found on the MessagePad 110, has everything needed to dial out and send a page, but nothing that will answer a call. Receiving only arrived with Newton OS 2.
