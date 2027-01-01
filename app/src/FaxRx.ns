@@ -1,0 +1,829 @@
+// FaxRx - fax receiver for Newton OS 1.x (MessagePad 110, OS 1.2)
+//
+// Drives an external Class 1 (EIA-578 / T.31) fax modem directly from a serial
+// endpoint and runs the called-side T.30 procedure itself, because the ROM's own
+// Fax Tool can only place calls and send.
+//
+// HDLC octets are exactly as they cross the serial line (first bit sent = LSB).
+
+constant kAppSymbol   := '|FaxRx:DFX|;
+constant kAppName     := "Fax Rx";
+constant kPackageName := "FaxRx:DFX";
+
+constant kHdrSoup  := "FaxRx:DFX";          // one entry per fax
+constant kDataSoup := "FaxRxData:DFX";      // compressed page data, ~1K per entry
+
+constant kChunk := 1024;
+constant kWidth := 1728;
+
+// ---- serial endpoint -------------------------------------------------------
+// Everything except page data is LF terminated, including HDLC frames (DLE ETX CR LF)
+constant kLineSpec := {
+	inputForm: 'raw, endCharacter: $\0A, byteCount: 512, discardAfter: 1024,
+	inputScript: func(ep, data) begin
+		// ep.hot: a command to send as soon as the modem says anything (the CR LF before its OK).
+		// The signal it is for starts about 0.1 s later, and waiting for the OK itself costs a third of that.
+		local c := ep.hot;
+		if c then begin ep.hot := nil; ep:Output(c, nil); ep.app:PendSent() end
+		else ep.app:GotPiece(data)
+	end
+};
+// Page data: fixed blocks, with a periodic look at the partial block for the tail
+constant kFastSpec := {
+	inputForm: 'raw, byteCount: 512, discardAfter: 1024, partialFrequency: 250,
+	inputScript: func(ep, data) ep.app:GotFast(data),
+	partialScript: func(ep, data) ep.app:GotFastPartial(data)
+};
+constant kConfig := [
+	{label: "aser", type: 'service, opCode: 512},
+	{label: "sbuf", type: 'option, opCode: 512, data: [0,0,2,0, 0,0,12,0, 0,0,0,8]},   // tx 512, rx 3072; the ROM refuses 4096 (-10007)
+	{label: "siop", type: 'option, opCode: 256, data: {bps: 19200, dataBits: 8, stopBits: 0, parity: 0}},
+	{label: "iflc", type: 'option, opCode: 256,
+	 data: {xonChar: 17, xoffChar: 19, useSoftFlowControl: nil, useHardFlowControl: nil}}
+];
+constant kSmallConfig := [
+	{label: "aser", type: 'service, opCode: 512},
+	{label: "sbuf", type: 'option, opCode: 512, data: [0,0,2,0, 0,0,4,0, 0,0,0,8]},   // tx 512, rx 1024
+	{label: "siop", type: 'option, opCode: 256, data: {bps: 19200, dataBits: 8, stopBits: 0, parity: 0}},
+	{label: "iflc", type: 'option, opCode: 256,
+	 data: {xonChar: 17, xoffChar: 19, useSoftFlowControl: nil, useHardFlowControl: nil}}
+];
+
+// used if the system refuses the larger buffers above
+constant kPlainConfig := [
+	{label: "aser", type: 'service, opCode: 512},
+	{label: "siop", type: 'option, opCode: 256, data: {bps: 19200, dataBits: 8, stopBits: 0, parity: 0}}
+];
+
+constant kListStyle := {font: 9218};         // Geneva 9
+
+// ---- page viewer -----------------------------------------------------------
+constant kVW := 232;     // window, pixels (multiple of 8)
+constant kVH := 256;
+constant kRB := 32;      // row bytes: longword aligned
+constant kImgSize := 8208;                  // 16 + kRB * kVH
+
+constant kViewer := {
+	_proto: @179,        // protoFloater
+	viewFlags: 580,      // floating, application (scroll arrows), clickable: the floater alone gets no taps
+	viewBounds: {left: 0, top: 0, right: 236, bottom: 300},
+	viewSetupFormScript: func() begin
+		local p := GetAppParams();
+		self.viewBounds := RelBounds(0, 0, p.appAreaWidth, p.appAreaHeight);
+		self.idxPage := nil; self.idx := nil; self.page := 0; self.zoom := nil; self.ox := 0; self.oy := 0;
+		self.img := nil; self.st := nil; self.bottom := nil;
+	end,
+	viewSetupDoneScript: func() :StartPage(),
+	viewQuitScript: func() begin self.st := nil; self.img := nil; end,
+
+	StartPage: func() begin
+		self.img := app:NewImage(); self.bottom := nil;
+		:ShowPlace();
+		// zoom: 1/2 scale across; both views keep the aspect ratio for either resolution
+		local sh := 3, ys := 2;                  // shifts: 1/8 across, one scan line in 4
+		if zoom then begin sh := 1; ys := 0 end;
+		if hdr.fine then ys := ys + 1;
+		if idxPage <> page then begin self.idx := []; self.idxPage := page end;
+		self.st := app:NewDecoder(hdr.n, page, img, sh, ys, ox, oy, idx);
+		:Dirty();
+		:SetupIdle(20);
+	end,
+	// "Page x of y", and only the buttons that lead somewhere. Zoomed in, they move up and down the page instead
+	ShowPlace: func() begin
+		local s := "Page" && NumberStr(page + 1) && "of" && NumberStr(hdr.pages), up := page > 0, down := page < hdr.pages - 1;
+		if hdr.bad then begin local i; for i := 0 to Length(hdr.bad) - 1 do if hdr.bad[i] = page + 1 then s := s & ", incomplete" end;
+		if zoom then begin s := s & ", zoomed"; up := oy > 0; down := not bottom end;
+		SetValue(vPlace, 'text, s);
+		if up then vPrev:Show() else vPrev:Hide();
+		if down then vNext:Show() else vNext:Hide();
+	end,
+	viewIdleScript: func() begin
+		if not st then return nil;
+		local s := st, lines := kVH;             // scan lines in the zoomed window
+		if hdr.fine then lines := kVH * 2;
+		local t := Ticks() + 30;                 // show progress twice a second
+		try
+			while st and Ticks() < t do if app:DecodeMore(st) then self.st := nil
+		onexception |evt.ex| do self.st := nil;
+		if zoom and not st and s.line < oy + lines then begin self.bottom := true; :ShowPlace() end;
+		:Dirty();
+		if st then 20 else nil
+	end,
+	viewDrawScript: func() begin
+		inherited:?viewDrawScript();
+		if img then :CopyBits(img, 2, 2, nil);
+	end,
+	viewClickScript: func(unit) begin
+		// tap the overview to zoom in there; tap the zoomed page to go back
+		local b := :GlobalBox();
+		local x := GetPoint(0, unit) - b.left - 2, y := GetPoint(1, unit) - b.top - 2;
+		if y >= kVH then return nil;
+		if zoom then begin self.zoom := nil; self.ox := 0; self.oy := 0 end
+		else begin
+			self.zoom := true;
+			self.ox := Max(0, Min(kWidth - kVW * 2, x * 8 - kVW)) div 8 * 8;
+			local ls := 4; if hdr.fine then ls := 8;
+			self.oy := Max(0, y * ls - 128);
+		end;
+		:StartPage();
+		true
+	end,
+	Turn: func(d) begin
+		local step := 200; if hdr.fine then step := 400;
+		if zoom then begin
+			if d > 0 and bottom then return nil;
+			if d < 0 and oy = 0 then return nil;
+			self.oy := Max(0, oy + d * step);
+		end
+		else begin
+			local n := page + d;
+			if n < 0 or n >= hdr.pages then return nil;
+			self.page := n;
+		end;
+		:StartPage();
+	end,
+	viewScrollDownScript: func() :Turn(1),
+	viewScrollUpScript: func() :Turn(-1),
+	stepChildren: [
+		{_proto: @226, text: "Prev", viewBounds: {left: 6, top: 264, right: 46, bottom: 278},
+		 viewSetupFormScript: func() begin local v := app:ViewerOf(); v.vPrev := self end,
+		 buttonClickScript: func() begin app:ViewerOf():Turn(-1) end},
+		{_proto: @226, text: "Next", viewBounds: {left: 52, top: 264, right: 92, bottom: 278},
+		 viewSetupFormScript: func() begin local v := app:ViewerOf(); v.vNext := self end,
+		 buttonClickScript: func() begin app:ViewerOf():Turn(1) end},
+		{_proto: @226, text: "Delete", viewBounds: {left: 98, top: 264, right: 146, bottom: 278},
+		 buttonClickScript: func() begin local v := app:ViewerOf(); app:DeleteFax(v.hdr); v:Close() end},
+		{_proto: @226, text: "Close", viewBounds: {left: 176, top: 264, right: 220, bottom: 278},
+		 buttonClickScript: func() begin app:ViewerOf():Close() end},
+		{_proto: @218, text: "", viewBounds: {left: 6, top: 284, right: 220, bottom: 300}, viewJustify: 0,
+		 viewSetupFormScript: func() begin local v := app:ViewerOf(); v.vPlace := self end}
+	]
+};
+
+// ---- the application -------------------------------------------------------
+constant kTheForm := {
+	_proto: @157,        // protoApp
+	title: "Fax Rx",
+	appSymbol: kAppSymbol,
+	viewBounds: {left: 0, top: 0, right: 236, bottom: 300},
+
+	viewSetupFormScript: func() begin
+		local p := GetAppParams();
+		self.viewBounds := RelBounds(0, 0, p.appAreaWidth, p.appAreaHeight);
+		self.ep := nil; self.status := "Ready"; self.mode := nil; self.next := nil;
+		self.deadline := nil; self.cur := nil; self.rxf := nil; self.busy := nil;
+		self.logv := []; self.pend := nil; self.pendMode := nil; self.pendNext := nil; self.tsi := nil; self.showLog := nil; self.logTop := 0; self.tries := 0; self.phase := nil; self.viewer := nil; self.answering := nil; self.closing := nil; self.txq := nil; self.eat := nil; self.twoNow := nil;
+		self.prv := nil; self.whole := nil; self.first := 0; self.kept := nil; self.refused := 0; self.drops := []; self.late := 0;
+		self.hdrs := []; self.vStat := nil; self.vList := nil;
+	end,
+	viewSetupDoneScript: func() begin
+		inherited:?viewSetupDoneScript();
+		:OpenSoups();
+		:LoadList();
+		:SetupIdle(500);
+	end,
+	viewQuitScript: func() begin
+		:CloseSoon(100);
+		inherited:?viewQuitScript();
+	end,
+	viewIdleScript: func() begin
+		if deadline and Ticks() > deadline then begin
+			self.deadline := nil;
+			try :Timeout() onexception |evt.ex| do :Fail("Internal error");
+		end;
+		500
+	end,
+
+	// ---- storage ----
+	OpenSoups: func() begin
+		local s := GetDefaultStore();
+		if s:HasSoup(kHdrSoup) then self.hs := s:GetSoup(kHdrSoup)
+		else self.hs := s:CreateSoup(kHdrSoup, [{structure: 'slot, path: 'n, type: 'int}]);
+		if s:HasSoup(kDataSoup) then self.ds := s:GetSoup(kDataSoup)
+		else self.ds := s:CreateSoup(kDataSoup, [{structure: 'slot, path: 'k, type: 'int}]);
+	end,
+	LoadList: func() begin
+		local a := [], c := Query(hs, {type: 'index, indexPath: 'n}), e := c:Entry();
+		while e do begin AddArraySlot(a, e); e := c:Next() end;
+		self.hdrs := a;
+		if vList then vList:Dirty();
+	end,
+	// data entries sort by k = fax * 65536 + page * 1024 + sequence
+	KeyOf: func(n, pg, seq) n * 65536 + pg * 1024 + seq,
+	NewFax: func() begin
+		local n := 1, l := Length(hdrs);
+		if l > 0 then n := hdrs[l - 1].n + 1;
+		// clear out orphans left by a reset in mid-call
+		local c := Query(ds, {type: 'index, indexPath: 'k, startKey: :KeyOf(n, 0, 0)}), e := c:Entry();
+		while e do begin EntryRemoveFromSoup(e); e := c:Next() end;
+		self.fax := {n: n, time: Time(), from: "", pages: 0, fine: nil, rate: 0, ok: nil, bytes: 0, bad: nil};      // bad: numbers of the pages that are not whole
+		self.prv := nil; self.whole := nil; self.first := 0; self.kept := nil; self.refused := 0; self.drops := []; self.late := 0;
+	end,
+	SaveFax: func() begin
+		if fax and fax.pages > 0 then begin
+			hs:Add(fax);
+			:LoadList();
+			local i, c, e;                        // attempts at a page that a better one replaced
+			for i := 0 to Length(drops) - 1 do begin
+				c := Query(ds, {type: 'index, indexPath: 'k, startKey: drops[i][0]}); e := c:Entry();
+				while e and e.k < drops[i][1] do begin EntryRemoveFromSoup(e); e := c:Next() end;
+			end;
+			self.drops := [];
+		end;
+		self.fax := nil;
+	end,
+	DeleteFax: func(h) begin
+		local lo := :KeyOf(h.n, 0, 0), hi := :KeyOf(h.n + 1, 0, 0);
+		local c := Query(ds, {type: 'index, indexPath: 'k, startKey: lo}), e := c:Entry();
+		while e and e.k < hi do begin EntryRemoveFromSoup(e); e := c:Next() end;
+		EntryRemoveFromSoup(h);
+		:LoadList();
+	end,
+
+	// ---- user interface ----
+	Say: func(s) begin self.status := s; if vStat then SetValue(vStat, 'text, s) end,
+	ViewerOf: func() viewer,
+	DrawLog: func(v) begin                       // 14 entries: seconds since start, then the event
+		local i, k, t, x, s;
+		for i := 0 to 13 do begin
+			k := (logTop + i) * 2;
+			if k < Length(logv) then begin
+				t := logv[k] - logv[0]; x := logv[k + 1];
+				s := NumberStr(t div 60) & "." & NumberStr(t mod 60 * 10 div 60) && x;
+				v:DrawShape(MakeText(s, 4, 1 + i * 12, 216, 13 + i * 12), kListStyle);
+			end;
+		end;
+	end,
+	ScrollLog: func() begin                      // tap for the next page, wraps round
+		self.logTop := logTop + 14;
+		if logTop * 2 >= Length(logv) then self.logTop := 0;
+		vList:Dirty();
+		true
+	end,
+	ToggleLog: func() begin self.showLog := not showLog; self.logTop := 0; vList:Dirty() end,
+	OpenFax: func(h) begin
+		self.viewer := BuildContext({_proto: kViewer, app: self, hdr: h});
+		viewer:Open();
+	end,
+	stepChildren: [
+		{_proto: @218, viewBounds: {left: 8, top: 22, right: 228, bottom: 62}, viewJustify: 0, text: "Ready",
+		 viewSetupFormScript: func() begin base.vStat := self; self.text := base.status end},
+		{_proto: @226, text: "Answer now", viewBounds: {left: 8, top: 68, right: 78, bottom: 82},
+		 buttonClickScript: func() base:Start(nil)},
+		{_proto: @226, text: "Wait for ring", viewBounds: {left: 84, top: 68, right: 160, bottom: 82},
+		 buttonClickScript: func() base:Start(true)},
+		{_proto: @226, text: "Stop", viewBounds: {left: 166, top: 68, right: 206, bottom: 82},
+		 buttonClickScript: func() base:Stop()},
+		{_proto: @226, text: "Log", viewBounds: {left: 8, top: 276, right: 40, bottom: 290},
+		 buttonClickScript: func() base:ToggleLog()},
+		{viewClass: 74, viewFlags: 515, viewFormat: 337, viewBounds: {left: 8, top: 92, right: 228, bottom: 272},
+		 viewSetupFormScript: func() base.vList := self,
+		 viewDrawScript: func() begin
+			if base.showLog then return base:DrawLog(self);
+			local h := base.hdrs, l := Length(h), i, e, s;
+			for i := 0 to Min(9, l - 1) do begin
+				e := h[l - 1 - i];
+				s := ShortDate(e.time) && HourMinute(e.time) && e.from & ", " & NumberStr(e.pages) & "p";
+				if not e.ok then s := s & " (partial)";
+				:DrawShape(MakeText(s, 4, 2 + i * 18, 216, 18 + i * 18), kListStyle);
+			end;
+			if l = 0 then :DrawShape(MakeText("No faxes received", 4, 2, 216, 18), kListStyle);
+		 end,
+		 viewClickScript: func(unit) begin
+			if base.showLog then return base:ScrollLog();
+			local i := (GetPoint(1, unit) - :GlobalBox().top - 2) div 18, l := Length(base.hdrs);
+			if i >= 0 and i < l and i < 10 then base:OpenFax(base.hdrs[l - 1 - i]);
+			true
+		 end}
+	],
+
+	// ---- modem plumbing ----
+	Start: func(wait) begin
+		if ep then return :Say("Already running - tap Stop first");
+		local t := Ticks(), i, k := 0;           // speed probe, for the log: 300 passes
+		self.logv := []; self.logTop := 0; self.pend := nil; self.tsi := nil;
+		for i := 1 to 300 do k := k + 1 - 1;
+		:Log("speed probe" && NumberStr(Ticks() - t) && "ticks");
+		self.waiting := wait; self.fax := nil; self.answering := nil; self.busy := true;
+		if not :OpenPort(kConfig) then if not :OpenPort(kSmallConfig) then if not :OpenPort(kPlainConfig) then
+			return :Say("Could not open the serial port");
+		:Say("Checking modem" & "...");
+		self.initq := ["ATE0Q0V1", "AT+FCLASS=1", "ATS0=0", "AT+FRM=?"];
+		self.rates := ""; self.tries := 0;
+		:Command("AT", 'Init, 3);
+	end,
+	OpenPort: func(options) begin
+		local err;
+		self.ep := {_proto: @174, app: self, hot: nil, configOptions: options, nextInputSpec: nil,
+			exceptionHandler: func(e) app:PortError(e.data)};
+		self.closing := nil;
+		try begin
+			err := ep:Instantiate(ep, nil);
+			if not err then err := ep:Connect(nil, nil);
+			// Not before this point: Instantiate would post a receive on the unconnected port,
+			// which never completes and blocks all later input (ROM 4B178, 4A2FC)
+			if not err then begin ep.nextInputSpec := kLineSpec; ep:SetInputSpec(kLineSpec) end;
+		end
+		onexception |evt.ex| do err := -1;
+		if err then begin :Log("port error" && NumberStr(err)); :CloseModem(); return nil end;
+		true
+	end,
+	// Abort never returns if called from a tap handler, so closing is always deferred
+	CloseSoon: func(ms) begin
+		self.closing := true;
+		if ep then AddDelayedAction(func(a) a:CloseModem(), [self], ms);
+	end,
+	CloseModem: func() begin
+		self.closing := true; self.deadline := nil; self.mode := nil; self.next := nil;
+		if ep then begin
+			local e := ep; self.ep := nil;
+			try begin e:Abort(); e:Disconnect() end onexception |evt.ex| do nil;
+			try e:Dispose() onexception |evt.ex| do nil;
+		end;
+		self.busy := nil;
+	end,
+	Stop: func() begin
+		if not ep or closing then return nil;
+		self.closing := true; self.next := nil; self.pend := nil; self.deadline := nil; ep.hot := nil;
+		if answering then begin
+			:EndPage();
+			try begin ep:Output($\18, nil); ep:Output("\nATH\n", nil) end onexception |evt.ex| do nil;
+		end;
+		:SaveFax();
+		:CloseSoon(500);
+		:Say("Stopped");
+	end,
+	// asynchronous errors from the endpoint
+	PortError: func(n) begin
+		if closing or not ep or n = -16005 then return nil;      // -16005: our own Abort
+		if n = -18003 then begin                 // input overrun: lose a few lines, not the call
+			:Log("input overrun");
+			if mode = 'fast then ep:SetInputSpec(kFastSpec) else ep:SetInputSpec(kLineSpec);
+			return nil;
+		end;
+		:Fail("Serial error " & NumberStr(n));
+	end,
+	Fail: func(why) begin
+		if closing then return nil;
+		self.closing := true;
+		self.next := nil; self.pend := nil; self.deadline := nil;
+		if ep then ep.hot := nil;
+		if ep and answering then begin
+			:EndPage();
+			try ep:Output("ATH\n", nil) onexception |evt.ex| do nil;
+		end;
+		:SaveFax();
+		:CloseSoon(500);
+		:Say(why);
+	end,
+	// send an AT command; the final result code goes to the method named by nxt
+	Command: func(s, nxt, secs) begin
+		self.mode := 'cmd; self.next := nxt; self.rxf := nil;
+		self.deadline := Ticks() + secs * 60; self.pend := nil; self.eat := nil; ep.hot := nil;
+		ep:Output(s & "\n", nil);
+		:Log(s);
+	end,
+
+	// one LF-terminated piece from the modem
+	GotPiece: func(d) begin
+		if not ep or closing then return nil;
+		try :DoPiece(d) onexception |evt.ex| do :Fail("Internal error");
+		if ep and mode = 'fast then ep.nextInputSpec := kFastSpec;
+	end,
+	DoPiece: func(d) begin
+		local n := Length(d), i, b;
+		if n = 2 then return nil;                // the CR LF before a result code
+		if n = 4 and mode <> 'frame then if ExtractByte(d, 0) = 79 then begin        // "OK"
+			// Turnarounds are tight, so the follow-up command was prepared in advance
+			if eat then begin self.eat := nil; return nil end;       // already acted on
+			if pend then begin ep:Output(pend, nil); :PendSent(); self.eat := nil; return nil end;
+			return :Result('ok);
+		end;
+		if mode = 'frame then begin              // inside an HDLC frame: undo DLE stuffing
+			if rxf then BinaryMunger(rxf, Length(rxf), 0, d, 0, nil)
+			else begin SetClass(d, 'faxdata); self.rxf := d end;
+			b := call kFrame with (rxf);         // src/frame.c: 0 = more to come, 2 = undamaged
+			if b = 0 then return nil;
+			self.mode := 'hdlc;
+			:Prepare(rxf, Length(rxf));
+			if b = 2 and pend then begin ep:Output(pend, nil); :PendSent() end;     // no need to wait for the OK
+			return nil;
+		end;
+		local s := "";
+		for i := 0 to n - 1 do begin
+			b := ExtractByte(d, i);
+			if b >= 32 and b < 127 then s := s & Chr(b);
+		end;
+		if StrLen(s) = 0 then return nil;
+		if StrEqual(s, "CONNECT") then begin
+			self.eat := nil;
+			if mode = 'hdlc then begin self.mode := 'frame; self.rxf := nil; return nil end;
+			if mode = 'fastcmd then begin
+				self.mode := 'fast; self.cur := nil; self.got := 0;
+				self.deadline := Ticks() + 600;
+				return nil;
+			end;
+			return :Result('connect);
+		end;
+		if StrEqual(s, "OK") then return :Result('ok);
+		if StrEqual(s, "NO CARRIER") then return :Result('nocarrier);
+		if StrEqual(s, "ERROR") then return :Result('error);
+		if StrEqual(s, "+FCERROR") then return :Result('fcerror);
+		if StrEqual(s, "RING") then return :Ring();
+		if next = 'Init then self.rates := s      // reply to AT+FRM=?
+		else :Log(s);                            // something we do not act on
+	end,
+	// the prepared command has gone out, perhaps ahead of the OK it answers
+	PendSent: func() begin
+		local c := pend;
+		self.mode := pendMode; self.next := pendNext; self.rxf := nil; self.pend := nil; self.eat := true;
+		self.deadline := Ticks() + 480;
+		:Log(c)
+	end,
+	// A frame is complete but its OK/ERROR has not arrived: work out the next receive command now
+	Prepare: func(f, n) begin
+		if n < 8 then return nil;
+		if band(ExtractByte(f, 1), 16) = 0 then begin        // more frames follow this one
+			if band(ExtractByte(f, 2), 254) = 66 then self.tsi := f;
+			self.pend := "AT+FRH=3\n"; self.pendMode := 'hdlc; self.pendNext := 'GotFrame;
+		end
+		else if band(ExtractByte(f, 2), 254) = 130 then begin
+			local b := ExtractByte(f, 4);
+			if ExtractByte(f, 3) = 16 then b := ExtractByte(f, 5);
+			:SetRate(b);
+			self.phase := 'tcf; self.tries := 0;
+			:PendFast();
+		end;
+	end,
+	SetRate: func(b) begin
+		local v := band(b, 12);
+		self.rate := 24;
+		if v = 8 then self.rate := 48;
+		if v = 4 then self.rate := 96;
+		if v = 12 then self.rate := 72;
+		self.fineNow := band(b, 64) <> 0;
+		self.twoNow := band(b, 128) <> 0;
+	end,
+	PendFast: func() begin
+		self.pend := if rate = 96 then "AT+FRM=96\n" else if rate = 72 then "AT+FRM=72\n"
+			else if rate = 48 then "AT+FRM=48\n" else "AT+FRM=24\n";
+		self.pendMode := 'fastcmd; self.pendNext := 'FastEnd;
+	end,
+	Log: func(s) if Length(logv) < 600 then begin AddArraySlot(logv, Ticks()); AddArraySlot(logv, s) end,
+	Result: func(r) begin
+		local n := next;
+		self.pend := nil;
+		if r <> 'connect then :Log(r);
+		if not n then return nil;
+		if r = 'connect and n <> 'Answered and n <> 'SendNext then return nil;
+		self.next := nil; self.deadline := nil;
+		if n = 'Init then :Init(r)
+		else if n = 'Answered then :Answered(r)
+		else if n = 'SendNext then :SendNext(r)
+		else if n = 'Quiet then :Quiet(r)
+		else if n = 'GotFrame then :GotFrame(r)
+		else if n = 'FastEnd then :FastEnd(r)
+		else if n = 'Aborted then :Aborted(r)
+		else if n = 'AfterFast then :AfterFast(r)
+		else if n = 'HungUp then :HungUp(r);
+	end,
+	Timeout: func() begin
+		if not ep then return nil;
+		if mode = 'fast then return :FastDone(nil);
+		local n := next;
+		self.next := nil;
+		if n = 'Init then return :Fail("No answer from the modem. Check cable and power.");
+		if n = 'Answered then return :Fail("No fax call to answer");
+		// a receive command is still pending in the modem: any character aborts it
+		if mode = 'hdlc or mode = 'frame or mode = 'fastcmd then begin
+			self.mode := 'cmd; self.next := 'Aborted; self.deadline := Ticks() + 120;
+			ep:Output($\18, nil);
+			return nil;
+		end;
+		if n = 'Aborted then return :Aborted('ok);
+		if n = 'HungUp then return :HungUp('ok);
+		if n = 'AfterFast then return :AfterFast('ok);
+		:Fail("Modem stopped responding");
+	end,
+
+	// ---- call set-up ----
+	Init: func(r) begin
+		if r <> 'ok then return :Fail("This modem has no Class 1 fax mode");
+		if Length(initq) > 0 then begin
+			local c := initq[0];
+			ArrayRemoveCount(initq, 0, 1);
+			return :Command(c, 'Init, 3);
+		end;
+		if waiting then begin self.mode := 'ring; :Say("Waiting for a call" & "...") end
+		else :Answer();
+	end,
+	Ring: func() if mode = 'ring then :Answer(),
+	Answer: func() begin
+		:NewFax();
+		self.answering := true; self.phase := 'dis; self.tries := 0; self.page := 0; self.seq := 0;
+		self.pageBytes := 0; self.t1 := Ticks() + 40 * 60;
+		self.txq := :DisFrames();
+		:Say("Answering" & "...");
+		:Command("ATA", 'Answered, 60);
+	end,
+	Answered: func(r) begin
+		if r <> 'connect then return :Fail("No fax call to answer");
+		self.next := 'SendNext;
+		:SendNext('connect);
+	end,
+
+	// ---- sending HDLC frames ----
+	RevBits: func(b) begin
+		local r := 0, i;
+		for i := 0 to 7 do begin r := r * 2 + band(b, 1); b := b div 2 end;
+		r
+	end,
+	DisFrames: func() begin
+		local id := userConfiguration.faxPhone, csi := [255, 3, 64], i, c, l := 0;
+		if id then l := StrLen(id);
+		for i := 19 to 0 by -1 do begin          // CSI is sent last digit first
+			c := 32;
+			if i < l then c := Ord(id[i]);
+			if not ((c >= 48 and c <= 57) or c = 43) then c := 32;
+			AddArraySlot(csi, :RevBits(c));
+		end;
+		// T.4 receiver, 98 or 196 lpi, 1728 pels, A4, 1-D or 2-D, 0 ms scan time.
+		// 2 = receiver, 4 + 8 = V.27ter + V.29, 64 = 196 lpi, 128 = 2-D
+		local sp := 206;
+		if StrLen(rates) > 0 and not StrPos(rates, "96", 0) then sp := 202;
+		[csi, [255, 19, 128, 0, sp, 112]]
+	end,
+	SendFrames: func(fs) begin self.txq := fs; :Command("AT+FTS=7", 'Quiet, 3) end,
+	Quiet: func(r) :Command("AT+FTH=3", 'SendNext, 5),
+	SendNext: func(r) begin
+		if r = 'connect then begin
+			if Length(txq) = 0 then return :Fail("Modem out of step");
+			local f := txq[0], o := [], b, i;
+			ArrayRemoveCount(txq, 0, 1);
+			for i := 0 to Length(f) - 1 do begin
+				b := f[i];
+				if b = 16 then AddArraySlot(o, 16);   // DLE stuffing
+				AddArraySlot(o, b);
+			end;
+			AddArraySlot(o, 16); AddArraySlot(o, 3);
+			self.mode := 'cmd; self.next := 'SendNext; self.deadline := Ticks() + 600;
+			ep:Output(o, nil);
+			if Length(txq) = 0 and phase = 'page then begin :PendFast(); ep.hot := pend end;
+			return nil;
+		end;
+		if r <> 'ok then return :Fail("Line dropped while sending");
+		:GetFrame();
+	end,
+
+	// ---- receiving HDLC frames ----
+	GetFrame: func() begin
+		:Command("AT+FRH=3", 'GotFrame, 4);
+		if phase = 'post or phase = 'bye then self.deadline := Ticks() + 8 * 60;
+		if tries > 0 then self.deadline := Ticks() + 10 * 60;
+		if phase = 'post and late > Ticks() then self.deadline := late;
+		self.mode := 'hdlc;
+	end,
+	Aborted: func(r) begin                       // nobody spoke before the deadline
+		if phase = 'bye then return :HangUp(true);
+		if phase = 'post then return :HangUp(nil);
+		if Ticks() > t1 then return :HangUp(nil);
+		self.phase := 'dis;
+		:SendFrames(:DisFrames());
+	end,
+	GotFrame: func(r) begin
+		local f := rxf;
+		self.rxf := nil;
+		if r = 'nocarrier and not (phase = 'post and late > Ticks() and tries < 12) then return :Aborted(r);
+		if r <> 'ok or not f or Length(f) < 8 then begin
+			// damaged frame: keep listening, the sender repeats it after its 3 s timer
+			if phase = 'tcf then self.phase := 'dis;
+			self.tries := tries + 1;
+			if tries > 12 and not (r <> 'nocarrier and phase = 'post and late > Ticks()) then return :HangUp(nil);
+			return :GetFrame();
+		end;
+		local c := band(ExtractByte(f, 2), 254);
+		:Log(c);
+		if c = 250 then return :HangUp(phase = 'bye);        // DCN
+		self.tries := 0;
+		if c = 78 or c = 94 then return :PostPage('page);    // MPS, PRI-MPS
+		if c = 46 or c = 62 then return :PostPage('bye);     // EOP, PRI-EOP
+		if c = 142 or c = 158 then return :PostPage('dis);   // EOM, PRI-EOM
+		:GetFrame();
+	end,
+	IdOf: func(f) begin                          // TSI digits arrive last one first
+		local s := "", i, c;
+		for i := Min(22, Length(f) - 7) to 3 by -1 do begin
+			c := :RevBits(ExtractByte(f, i));
+			if c > 32 and c < 127 then s := s & Chr(c);
+		end;
+		s
+	end,
+
+	// ---- receiving high-speed data ----
+	FastEnd: func(r) begin                       // FRM ended without any data
+		if r = 'nocarrier and phase = 'tcf then return :TrainResult(nil);
+		:GetFrame();                              // +FCERROR: the sender went back to V.21
+	end,
+	GotFast: func(d) begin
+		if not ep or closing then return nil;
+		try :AddFast(d) onexception |evt.ex| do begin :Fail("Out of memory"); return nil end;
+		if :FastTail(nil) then begin
+			ep.nextInputSpec := kLineSpec;
+			:FastDone(true);
+		end
+		// Bytes that share a delivery with the end of this block do not count as new to the
+		// ROM (4AE28), so partialScript may never see them. Posting the spec again fixes that.
+		else AddDelayedAction(func(a, g) if a.mode = 'fast and a.got = g and a.ep and not a.closing then a.ep:SetInputSpec(kFastSpec), [self, got], 500);
+	end,
+	GotFastPartial: func(d) begin
+		if not ep or closing or mode <> 'fast then return nil;
+		if not :FastTail(d) then return nil;
+		try :AddFast(d) onexception |evt.ex| do begin :Fail("Out of memory"); return nil end;
+		ep.nextInputSpec := kLineSpec;
+		ep:FlushInput();
+		ep:SetInputSpec(kLineSpec);
+		:FastDone(true);
+	end,
+	// true if the data so far ends with "NO CARRIER" CR LF
+	FastTail: func(d) begin
+		local n := 0, m := 0, i, b, w := kTail;
+		if d then n := Length(d);
+		if cur then m := Length(cur);
+		if n + m < 12 then return nil;
+		for i := 1 to 12 do begin
+			if i <= n then b := ExtractByte(d, n - i) else b := ExtractByte(cur, m - (i - n));
+			if b <> w[i - 1] then return nil;
+		end;
+		true
+	end,
+	AddFast: func(d) begin
+		self.deadline := Ticks() + 480;
+		self.got := got + Length(d);
+		if phase = 'page and cur and Length(cur) >= kChunk then :FlushChunk();
+		if cur then BinaryMunger(cur, Length(cur), 0, d, 0, nil)
+		else begin SetClass(d, 'faxdata); self.cur := d end;
+	end,
+	FlushChunk: func() begin
+		if cur then begin
+			if twoNow then ds:Add({k: :KeyOf(fax.n, page, seq), d: cur, m: true})       // m: 2-D coded
+			else ds:Add({k: :KeyOf(fax.n, page, seq), d: cur});
+			self.seq := seq + 1;
+			fax.bytes := fax.bytes + Length(cur);
+			self.prv := cur; self.cur := nil;
+		end;
+	end,
+	FastDone: func(tail) begin
+		self.mode := 'cmd; self.next := nil; self.deadline := nil;
+		if not tail then begin                   // data stalled: abort the receive command
+			ep.nextInputSpec := kLineSpec;
+			ep:FlushInput(); ep:SetInputSpec(kLineSpec);
+			ep:Output($\18, nil);
+			self.next := 'AfterFast; self.deadline := Ticks() + 120;
+			return nil;
+		end;
+		:AfterFast('ok);
+	end,
+	AfterFast: func(r) begin
+		if phase = 'tcf then return :TrainResult(cur);
+		self.phase := 'post;
+		:GetFrame();                              // listen first, then do the slow work
+		if got > 60 then begin
+			local w := call kWhole with (prv, cur);
+			try :FlushChunk() onexception |evt.ex| do :Fail("Out of memory");
+			if not fax then return nil;
+			:Keep(w = 1);
+			if w <> 1 then begin                  // the sender does not know, and goes on to the end of its page: wait for that
+				self.late := Ticks() + (if rate < 72 then 120 else 60) * 60;
+				if mode = 'hdlc then self.deadline := late;
+			end;
+			fax.fine := fineNow;
+			fax.rate := rate * 100;
+		end;
+		self.cur := nil; self.prv := nil;
+		:Say("Page" && NumberStr(page + 1) && "received (" & NumberStr(got div 1024) & "K)");
+	end,
+	// A page may be sent more than once: keep the whole one, or else the longest. Chunks first to seq - 1 are the newest
+	Keep: func(w) begin
+		local lo := :KeyOf(fax.n, page, 0), a := [lo + first, lo + seq];
+		if kept and (w or got >= pageBytes) then begin
+			AddArraySlot(drops, kept); fax.bytes := fax.bytes - pageBytes; self.kept := nil;
+		end;
+		if kept then begin AddArraySlot(drops, a); fax.bytes := fax.bytes - got end
+		else begin self.kept := a; self.pageBytes := got; self.whole := w end;
+		self.first := seq;
+	end,
+	// this page is as good as it gets: go on to the next
+	PageOver: func() begin
+		if not whole then begin
+			if not fax.bad then fax.bad := [];
+			AddArraySlot(fax.bad, page + 1);
+		end;
+		self.page := page + 1; fax.pages := page;
+		self.seq := 0; self.first := 0; self.kept := nil; self.refused := 0; self.pageBytes := 0; self.whole := nil; self.late := 0;
+	end,
+	// The training check is 1.5 s of zeros; want an unbroken run of at least 1 s
+	TrainResult: func(d) begin
+		local run := 0, best := 0, i, n := 0;
+		if d then n := Length(d) - 4;
+		for i := 0 to n by 8 do                   // looks at half of the bytes: we have 3 s to answer
+			if ExtractXLong(d, i) = 0 then run := run + 8
+			else begin if run > best then best := run; run := 0 end;
+		if run > best then best := run;
+		self.cur := nil;
+		if best >= rate * 100 div 8 then begin
+			self.phase := 'page;
+			:SendFrames([[255, 19, 132]]);       // CFR
+			:Say("Receiving page" && NumberStr(page + 1) && "at" && NumberStr(rate * 100) && "bps" & "...");
+		end
+		else begin
+			self.phase := 'dis;
+			:SendFrames([[255, 19, 68]]);        // FTT
+			:Say("Line noisy, retraining" & "...");
+		end;
+	end,
+	EndPage: func() begin                        // keep whatever arrived of a broken page
+		if phase = 'page and cur then begin
+			try begin :FlushChunk(); :Keep(nil) end onexception |evt.ex| do nil;
+		end;
+		self.cur := nil; self.prv := nil;
+		if fax and tsi then begin fax.from := :IdOf(tsi); self.tsi := nil end;
+		if fax and pageBytes > 0 then :PageOver();
+	end,
+	PostPage: func(nxt) begin
+		if pageBytes > 0 then begin              // a repeated MPS/EOP must not count twice
+			if not whole and refused < 2 then begin  // the signal broke off: ask for the page again
+				self.refused := refused + 1; self.late := 0;
+				self.phase := 'dis;
+				self.t1 := Ticks() + 40 * 60;
+				:Say("Page" && NumberStr(page + 1) && "broke off, asking for it again" & "...");
+				return :SendFrames([[255, 19, 76]]);  // RTN
+			end;
+			:PageOver();
+			if nxt = 'bye then fax.ok := true;
+		end
+		else if page = 0 then begin              // nothing usable: ask for retraining
+			self.phase := 'dis;
+			return :SendFrames([[255, 19, 76]]);  // RTN
+		end;
+		self.phase := nxt;
+		self.t1 := Ticks() + 40 * 60;
+		:SendFrames([[255, 19, 140]]);           // MCF
+	end,
+	HangUp: func(good) begin
+		self.good := good;
+		:EndPage();
+		:Command("ATH", 'HungUp, 3);
+	end,
+	HungUp: func(r) begin
+		local p := 0, bad := 0;
+		self.answering := nil;
+		if fax then begin p := fax.pages; if fax.bad then bad := Length(fax.bad) end;
+		:SaveFax();
+		if good and p > 0 and bad > 0 then :Say("Received" && NumberStr(p) && "page(s)" & "," && NumberStr(bad) && "incomplete")
+		else if good and p > 0 then :Say("Received" && NumberStr(p) && "page(s)")
+		else if p > 0 then :Say("Call ended early; kept" && NumberStr(p) && "page(s)")
+		else :Say("Call ended, no pages received");
+		if waiting then begin self.mode := 'ring; self.next := nil; self.deadline := nil end
+		else :CloseSoon(200);
+	end,
+
+	// ---- T.4 one-dimensional decoder ----
+	NewImage: func() begin
+		local b := Clone(kZeros), n;
+		SetClass(b, 'bits);
+		while Length(b) < kImgSize do begin
+			n := Min(Length(b), kImgSize - Length(b));
+			BinaryMunger(b, Length(b), 0, kZeros, 0, Min(n, 256));
+		end;
+		StuffByte(b, 5, kRB);                    // rowBytes
+		StuffByte(b, 12, kVH div 256); StuffByte(b, 13, kVH mod 256);
+		StuffByte(b, 15, kVW);
+		{bits: b, bounds: {left: 0, top: 0, right: kVW, bottom: kVH}}
+	end,
+	// idx: [line, chunk key, decoder state] at the start of each chunk of this page, filled as we go
+	NewDecoder: func(n, pg, img, sh, ys, ox, oy, idx) begin
+		local lo := :KeyOf(n, pg, 0), e := [0, lo, kState0], i, b;
+		for i := 0 to Length(idx) - 1 do if idx[i][0] < oy then e := idx[i];
+		local c := Query(ds, {type: 'index, indexPath: 'k, startKey: e[1]}), ent := c:Entry(), two := 0;
+		if ent and ent.k < lo + 1024 and ent.m then two := 1;
+		b := e[2];
+		if two = 1 and e[0] = 0 and e[1] = lo then b := kState2;
+		b := Clone(b);
+		StuffLong(b, 16, two); StuffLong(b, 0, sh); StuffLong(b, 4, ys); StuffLong(b, 8, ox); StuffLong(b, 12, oy);
+		{cursor: c, hi: lo + 1024, ent: ent, state: b, two: two, line: e[0], bits: img.bits, idx: idx}
+	end,
+	// Decode one chunk into the bitmap (src/decode.c); true when the page or window is finished
+	DecodeMore: func(st) begin
+		local e := st.ent, d := kNoData, a := st.idx, l := Length(a), r;
+		if e and e.k < st.hi then begin
+			// 2-D states are half a K each, so only one in four is kept
+			if (l = 0 or a[l - 1][1] < e.k) and (st.two = 0 or band(e.k, 3) = 0) then AddArraySlot(a, [st.line, e.k, Clone(st.state)]);
+			d := e.d;
+			st.ent := st.cursor:Next();
+		end;
+		r := call kDecode with (st.state, d, st.bits, kTables);
+		if not r then return true;
+		st.line := r div 2;
+		band(r, 1) = 1 or d = kNoData
+	end
+};

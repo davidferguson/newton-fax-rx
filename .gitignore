@@ -1,0 +1,25 @@
+# Newton ROM images are Apple's copyright, and must never be committed
+*.rom
+*.ROM
+/roms/*
+!/roms/README.md
+
+# compiled
+__pycache__/
+*.pyc
+*.o
+*.dylib
+*.dSYM/
+/fax-tester/linetest
+/fax-tester/tests/hwloop
+
+# written by the tests and tools
+/app/emulator/*.png
+/app/tests/*.pickle
+/fax-tester/tests/*.png
+/loader/tests/*.png
+/fax-tester/*.pbm
+*.wav
+*.raw
+
+.DS_Store

@@ -1,0 +1,59 @@
+diff --git a/emu-core/e8530.c b/emu-core/e8530.c
+index 630f661..a02f476 100644
+--- a/emu-core/e8530.c
++++ b/emu-core/e8530.c
+@@ -453,7 +453,7 @@ void e8530_set_params (e8530_t *scc, unsigned chn)
+ 		div = (c->wr[13] << 8) | c->wr[12];
+ 		div = 2 * mul * (div + 2);
+ 
+-		c->char_clk_div = (c->bpc + c->stop + 1) * div;
++		c->char_clk_div = (2 * c->bpc + c->stop + 2) * div / 2;	/* stop is in half bits */
+ 
+ 		if (c->parity != 0) {
+ 			c->char_clk_div += div;
+diff --git a/emu-core/mmu.c b/emu-core/mmu.c
+index c2b6db1..570011b 100644
+--- a/emu-core/mmu.c
++++ b/emu-core/mmu.c
+@@ -206,7 +206,7 @@ int arm_translate (arm_t *c, uint32_t *addr, uint32_t *mask,
+ 	case 0x00:
+ 		/* section translation fault */
+ 		*mask = 0;
+-		*domn = 0;
++		*domn = arm_get_bits (desc1, 5, 4);	/* ARM610 reports it; Newton OS relies on it */
+ 		*sect = 1;
+ 		return (1);
+ 
+@@ -247,7 +247,7 @@ int arm_translate (arm_t *c, uint32_t *addr, uint32_t *mask,
+ 		/* large page */
+ 		ap = 4 + 2 * arm_get_bits (*addr, 14, 2);
+ 		*addr = (desc2 & 0xffff0000) | (*addr & 0x0000ffff);
+-		*mask = 0xffff0000;
++		*mask = 0xffffc000;	/* permissions are per 16K subpage */
+ 		*perm = arm_get_bits (desc2, ap, 2);
+ 		return (0);
+ 
+@@ -255,7 +255,7 @@ int arm_translate (arm_t *c, uint32_t *addr, uint32_t *mask,
+ 		/* small page */
+ 		ap = 4 + 2 * arm_get_bits (*addr, 10, 2);
+ 		*addr = (desc2 & 0xfffff000) | (*addr & 0x00000fff);
+-		*mask = 0xfffff000;
++		*mask = 0xfffffc00;	/* permissions are per 1K subpage */
+ 		*perm = arm_get_bits (desc2, ap, 2);
+ 		return (0);
+ 
+diff --git a/emu-core/runt.c b/emu-core/runt.c
+index 0e29b6a..5cbab1d 100644
+--- a/emu-core/runt.c
++++ b/emu-core/runt.c
+@@ -808,9 +808,7 @@ bool runt_step(runt_t *c) {
+     
+   c->ticks += 2;
+ 
+-  if (c->ticks % 10 == 4) {
+-    e8530_clock (c->scc, 1);
+-  }
++  e8530_clock (c->scc, 2);	/* the SCC runs from the same 3.6864 MHz clock as the tick counter */
+ 
+   if (c->rtcAlarm != 0 && runt_get_rtc(c) >= c->rtcAlarm) {
+     runt_interrupt_raise(c, RuntInterruptAlarm);
